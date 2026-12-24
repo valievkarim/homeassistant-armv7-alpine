@@ -13,11 +13,13 @@ index below.
 
 ## Images
 
-Latest:
+Stable (also available as `latest`, same image):
 
 ```
-ghcr.io/valievkarim/homeassistant-armv7-alpine/armv7-homeassistant:2026.12.3
+ghcr.io/valievkarim/homeassistant-armv7-alpine/armv7-homeassistant:stable
 ```
+
+Current stable is `2026.12.3`.
 
 Other tags: `2026.7.0`, `2026.7.1`, `2026.7.2`, `2026.7.3`, `2026.7.4`,
 `2026.8.0`, `2026.8.1`, `2026.8.2`, `2026.8.3`,
@@ -29,9 +31,11 @@ Other tags: `2026.7.0`, `2026.7.1`, `2026.7.2`, `2026.7.3`, `2026.7.4`,
 ## Running it
 
 Follow the official [Home Assistant Container guide](https://www.home-assistant.io/installation/linux/),
-replacing `ghcr.io/home-assistant/home-assistant:stable` with the image tag
-above. The guide's Compose file already maps a persistent `/config` volume;
-keep that mapping.
+replacing `ghcr.io/home-assistant/home-assistant:stable` with
+`ghcr.io/valievkarim/homeassistant-armv7-alpine/armv7-homeassistant:stable`
+(or a pinned version from the list above to avoid surprise breaking changes
+on monthly releases). The guide's Compose file already maps a persistent
+`/config` volume; keep that mapping.
 
 ## Wheel index
 
@@ -76,7 +80,11 @@ install dry run against the local index (`reports/hacs-<ver>-ok.txt`).
 
 Everything needed is in this repo: `./build-3.sh` builds all versions,
 `./build.py --wheels <dir> publish` uploads the index, `./build.py push`
-(with `HA_VERSION` set) uploads the images. See `./build.py --help`.
+(with `HA_VERSION` set) uploads that version's images. After pushing the
+stable version, `HA_VERSION=<stable> ./build.py push_floating` moves
+`:stable`/`:latest` to it (optimized builds only, run once — never via
+`build-3.sh`, whose loop would leave them on the oldest version).
+See `./build.py --help`.
 
 ## Per-release records
 

@@ -31,6 +31,7 @@ REBUILD_IMAGES=1 (rebuild tagged images instead of skipping them).
 import argparse
 import hashlib
 import io
+import json
 import logging
 import os
 import random
@@ -51,6 +52,7 @@ from datetime import datetime
 from enum import Enum
 from functools import cache
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 import yaml
@@ -1359,10 +1361,70 @@ def stage_hacs(v: Versions) -> None:
         run_timed(name, v, fn)
 
 
+VERSION_TAG = re.compile(r"^\d{4}\.\d+\.\d+$")
+
+
+@beartype
+def version_key(tag: str) -> tuple[int, int, int]:
+    """Numeric sort key for YYYY.MM.P version tags."""
+    major, minor, patch = tag.split(".")
+    return (int(major), int(minor), int(patch))
+
+
+@beartype
+def public_version_tags(repo: str) -> list[str]:
+    """Public YYYY.MM.P tags of a ghcr.io container package, oldest to newest.
+
+    Lists versions via gh api with pagination; fails clearly when none are found."""
+    prefix = "ghcr.io/"
+    assert repo.startswith(prefix), f"repo must start with {prefix!r}, got {repo!r}"
+    path = repo.removeprefix(prefix)
+    owner, sep, package = path.partition("/")
+    assert sep and package, f"repo must be ghcr.io/<owner>/<package>, got {repo!r}"
+    encoded = quote(package, safe="")
+    tags: set[str] = set()
+    page = 1
+    while True:
+        endpoint = f"users/{owner}/packages/container/{encoded}/versions?per_page=100&page={page}"
+        raw = output(["gh", "api", endpoint], log_output=False)
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            raise SystemExit(f"listing public tags failed: invalid JSON for {repo} (page {page})")
+        if not isinstance(data, list):
+            raise SystemExit(f"listing public tags failed: unexpected response for {repo} (page {page})")
+        for version in data:
+            try:
+                version_tags = version["metadata"]["container"]["tags"]
+            except (KeyError, TypeError):
+                continue
+            for tag in version_tags or []:
+                if isinstance(tag, str) and VERSION_TAG.fullmatch(tag):
+                    tags.add(tag)
+        if len(data) < 100:
+            break
+        page += 1
+        assert page <= 100, f"listing public tags for {repo}: too many pages"
+    if not tags:
+        raise SystemExit(f"no public YYYY.MM.P version tags for {repo}")
+    return sorted(tags, key=version_key)
+
+
+@beartype
+def _push_one(remote: str) -> None:
+    """Push one remote tag, retrying once: ghcr intermittently answers "denied"."""
+    try:
+        run(["docker", "push", remote])
+    except subprocess.CalledProcessError:
+        logger.warning("retrying: ghcr intermittently answers \"denied\" for a new package")
+        run(["docker", "push", remote])
+
+
 @beartype
 def stage_push(v: Versions) -> None:
     """Not in STAGES (token needs: gh auth refresh -h github.com -s write:packages).
-    New ghcr packages are private by default."""
+    New ghcr packages are private by default. Versioned tags only; see
+    push_floating to move :stable/:latest (run once, not via build-3.sh)."""
     registry = os.environ.get("REGISTRY", "ghcr.io/valievkarim/homeassistant-armv7-alpine")
     user = output(["gh", "api", "user", "--jq", ".login"]).strip()
     token = output(["gh", "auth", "token"], log_output=False).strip()
@@ -1370,11 +1432,79 @@ def stage_push(v: Versions) -> None:
     for img in v.images:
         remote = f"{registry}/{img.removeprefix(f'local/{OPT.name}/')}"
         run(["docker", "tag", img, remote])
-        try:
-            run(["docker", "push", remote])
-        except subprocess.CalledProcessError:
-            logger.warning("retrying: ghcr intermittently answers \"denied\" for a new package")
-            run(["docker", "push", remote])
+        _push_one(remote)
+
+
+@beartype
+def stage_push_floating(v: Versions) -> None:
+    """Not in STAGES. Move :stable and :latest to this HA_VERSION's final image.
+    Run once with HA_VERSION=<stable> after its push (optimized builds only),
+    never via build-3.sh: the loop would leave them on the last (oldest) version."""
+    if v.noopt:
+        logger.info("refusing :stable/:latest: not a --python-optimize build (%s)", v.img_ha)
+        raise SystemExit("push_floating needs --python-optimize")
+    registry = os.environ.get("REGISTRY", "ghcr.io/valievkarim/homeassistant-armv7-alpine")
+    remote_ha = f"{registry}/{v.img_ha.removeprefix(f'local/{OPT.name}/')}"
+    repo = remote_ha.rsplit(":", 1)[0]
+    tags = public_version_tags(repo)
+    if v.ha not in tags:
+        raise SystemExit(f"refusing :stable/:latest: {v.ha} has no public version tag for {repo}")
+    maximum = max(tags, key=version_key)
+    if version_key(v.ha) != version_key(maximum):
+        raise SystemExit(f"refusing :stable/:latest: {v.ha} is not the maximum public version tag for {repo} (max is {maximum})")
+    logger.info("floating guard: %s is the maximum of %d public version tags (max %s)", v.ha, len(tags), maximum)
+    user = output(["gh", "api", "user", "--jq", ".login"]).strip()
+    token = output(["gh", "auth", "token"], log_output=False).strip()
+    run(["docker", "login", "ghcr.io", "-u", user, "--password-stdin"], stdin=token)
+    if not succeeds(["docker", "image", "inspect", v.img_ha]):
+        logger.info("local %s missing, pulling %s", v.img_ha, remote_ha)
+        run(["docker", "pull", "--platform", PLATFORM, remote_ha])
+        run(["docker", "tag", remote_ha, v.img_ha])
+    for floating in ("stable", "latest"):
+        floating_remote = f"{repo}:{floating}"
+        run(["docker", "tag", v.img_ha, floating_remote])
+        _push_one(floating_remote)
+
+
+@beartype
+def release_notes(v: Versions, registry: str) -> str:
+    """Notes for the HA_VERSION GitHub release: image tag, wheel index, records."""
+    remote_ha = f"{registry}/{v.img_ha.removeprefix(f'local/{OPT.name}/')}"
+    return (
+        f"Home Assistant {v.ha} for armv7 (Alpine/musl).\n\n"
+        f"Image: `{remote_ha}` (also `:stable`/`:latest` when this is the current stable).\n\n"
+        f"Wheel index: {WHEELS_INDEX}\n\n"
+        f"Records: `freeze/official-{v.ha}.txt`, `reports/hacs-{v.ha}-ok.txt`, `reports/hacs-{v.ha}-failed.txt`.\n"
+    )
+
+
+@beartype
+def stage_release(v: Versions) -> None:
+    """Not in STAGES. Create the GitHub release for this HA_VERSION in the public repo.
+
+    Tag and title are the version; notes name the pushed image tag, the wheel
+    index, and the freeze/reports records. Idempotent: an existing release has
+    its notes refreshed instead of being duplicated. Fails clearly when the
+    version image tag or the records are missing. Releases live in
+    RELEASE_REPO (default valievkarim/homeassistant-armv7-alpine), not this
+    build checkout."""
+    registry = os.environ.get("REGISTRY", "ghcr.io/valievkarim/homeassistant-armv7-alpine")
+    release_repo = os.environ.get("RELEASE_REPO", "valievkarim/homeassistant-armv7-alpine")
+    remote_ha = f"{registry}/{v.img_ha.removeprefix(f'local/{OPT.name}/')}"
+    repo = remote_ha.rsplit(":", 1)[0]
+    tags = public_version_tags(repo)
+    if v.ha not in tags:
+        raise SystemExit(f"refusing release {v.ha}: no public version tag for {repo}")
+    missing = [str(p) for p in (v.freeze, ROOT / f"reports/hacs-{v.ha}-ok.txt", ROOT / f"reports/hacs-{v.ha}-failed.txt") if not p.is_file()]
+    if missing:
+        raise SystemExit(f"refusing release {v.ha}: missing records: {', '.join(missing)}")
+    title = f"Home Assistant {v.ha} for armv7"
+    notes = release_notes(v, registry)
+    if succeeds(["gh", "release", "view", v.ha, "--repo", release_repo]):
+        logger.info("release %s exists in %s, refreshing notes", v.ha, release_repo)
+        run(["gh", "release", "edit", v.ha, "--title", title, "--notes", notes, "--repo", release_repo])
+        return
+    run(["gh", "release", "create", v.ha, "--title", title, "--notes", notes, "--repo", release_repo])
 
 
 @beartype
